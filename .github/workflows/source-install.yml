@@ -1,0 +1,116 @@
+name: Apple Silicon source install
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: Apple Silicon runner
+        type: choice
+        options: [macos-15, macos-26]
+        default: macos-15
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    timeout-minutes: 35
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_ANALYTICS: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: tap
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: SsjRaz/systems-performance-engine
+          ref: f49cda0f75f326469a940d29dc647fcbfb8533d8
+          persist-credentials: false
+          path: source
+      - name: Verify a clean Apple Silicon starting point
+        run: |
+          test "$(uname -m)" = arm64
+          test -z "$(command -v spe)"
+          test ! -e "$(brew --cellar)/spe"
+          installed_taps=$(brew tap)
+          if grep -Fxiq 'ssjraz/spe' <<< "$installed_taps"; then
+            echo "::error::The SPE tap was already installed"
+            exit 1
+          fi
+      - name: Select the proposed formula for pull requests and staging
+        if: github.event_name == 'pull_request' || github.repository != 'SsjRaz/homebrew-spe'
+        run: brew tap SsjRaz/spe "$GITHUB_WORKSPACE/tap"
+      - name: Install SPE from source by its fully qualified name
+        run: |
+          brew install --build-from-source SsjRaz/spe/spe
+          test "$(command -v spe)" = "$(brew --prefix)/bin/spe"
+          test "$(file -Lb "$(command -v spe)")" = "Mach-O 64-bit executable arm64"
+          brew linkage --test SsjRaz/spe/spe
+          otool -L "$(command -v spe)" | grep -F /usr/lib/libcurl.4.dylib
+          brew test SsjRaz/spe/spe
+      - name: Verify public tap origin and installed formula
+        if: github.event_name == 'workflow_dispatch' && github.repository == 'SsjRaz/homebrew-spe'
+        run: |
+          repo=$(brew --repository ssjraz/spe)
+          url=$(git -C "$repo" remote get-url origin | tr '[:upper:]' '[:lower:]')
+          test "${url%.git}" = 'https://github.com/ssjraz/homebrew-spe'
+          test "$(git -C "$repo" rev-parse HEAD)" = "$GITHUB_SHA"
+          cmp "$repo/Formula/spe.rb" tap/Formula/spe.rb
+      - name: Show compiler errors if installation failed
+        if: failure()
+        run: grep -m 12 'error:' ~/Library/Logs/Homebrew/spe/*.log || true
+      - name: Verify installed source identity and isolated PyYAML 6.0.3
+        run: |
+          pkg=$(brew --prefix spe)
+          info="$pkg/share/spe/BUILD-INFO"
+          grep -Fx "source_commit=$(git -C source rev-parse HEAD)" "$info"
+          grep -Fx "source_tree=$(git -C source rev-parse 'HEAD^{tree}')" "$info"
+          "$pkg/libexec/venv/bin/python3.13" -I - <<'PY'
+          from pathlib import Path
+          import sys
+          import yaml
+          assert sys.flags.isolated and sys.version_info[:2] == (3, 13)
+          assert sys.prefix != sys.base_prefix and yaml.__version__ == "6.0.3"
+          assert Path(yaml.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+          assert not yaml.__with_libyaml__
+          PY
+      - name: Exercise the installed CLI
+        run: |
+          tap/test/acceptance.sh "$(command -v spe)" "$GITHUB_WORKSPACE/source"
+          python3 source/tests/preview_install.py "$(brew --prefix spe)/share/spe"
+      - name: Upgrade from source and verify both SPE kegs are installed
+        env:
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: |
+          # Model a packaging-only revision locally, using the same source digest.
+          old_keg=$(cd "$(brew --prefix)/opt/spe" && pwd -P)
+          cd "$(brew --repository ssjraz/spe)"
+          sed -i '' '/^  license /a\
+            revision 1
+          ' Formula/spe.rb
+          brew upgrade --build-from-source SsjRaz/spe/spe
+          new_keg=$(cd "$(brew --prefix)/opt/spe" && pwd -P)
+          test "$old_keg" != "$new_keg"
+          test -d "$old_keg" && test -d "$new_keg"
+          test "$new_keg" = "${old_keg}_1"
+          brew list --versions spe
+          brew test SsjRaz/spe/spe
+      - name: Uninstall every installed SPE version
+        run: brew uninstall --force SsjRaz/spe/spe
+      - name: Verify the Cellar, opt, executable and installed formula list are clear
+        run: |
+          prefix=$(brew --prefix)
+          for path in "$(brew --cellar)/spe" "$prefix/opt/spe" "$prefix/bin/spe" "$prefix/var/homebrew/linked/spe"; do
+            if [[ -e "$path" || -L "$path" ]]; then
+              echo "::error::SPE path still present after uninstall $path"
+              exit 1
+            fi
+          done
+          installed=$(brew list --formula --full-name)
+          if grep -Eq '(^|/)spe$' <<< "$installed"; then
+            echo "::error::SPE still appears in the installed formula list"
+            exit 1
+          fi
+          test -z "$(command -v spe)"
